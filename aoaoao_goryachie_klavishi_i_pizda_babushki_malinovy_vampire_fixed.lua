@@ -1753,51 +1753,53 @@ do
         return r
     end
 
-    -- 2) Hook TradeAPI/SuggestRemoveItem via __namecall on the RemoteEvent
+    -- v54: hook lives in its own function (used to be a big inline closure,
+    -- which pushed the chunk past Delta's 200-local register limit on iPad:
+    -- 'Out of local registers when trying to allocate oldNamecall'.
+    local function _suggestRemoveNamecall(origNamecall, self, ...)
+        if self == suggestRemoveEvent and getnamecallmethod() == "FireServer" then
+            local uniqueId = select(1, ...)
+            if mockState.active and mockState.trade then
+                pcall(function()
+                    local item = TradeApp.can_suggest_removal_items and TradeApp.can_suggest_removal_items[uniqueId]
+                    local petName = item and ((InventoryDB.pets and InventoryDB.pets[item.kind] and InventoryDB.pets[item.kind].name) or item.kind) or "item"
+                    TradeApp:_render_message_in_trade_chat(nil, "You want " .. CONFIG.PARTNER_NAME .. " to remove " .. petName .. " from their offer", false)
+                end)
+                task.spawn(function()
+                    task.wait(0.6)
+                    if not mockState.active or not mockState.trade then return end
+                    for i, item in ipairs(mockState.trade.recipient_offer.items) do
+                        if item.unique == uniqueId then
+                            table.remove(mockState.trade.recipient_offer.items, i)
+                            mockState.trade.recipient_offer.negotiated = false
+                            mockState.trade.sender_offer.negotiated = false
+                            if mockState.trade.current_stage == "confirmation" then
+                                mockState.trade.current_stage = "negotiation"
+                                mockState.trade.sender_offer.confirmed = false
+                                mockState.trade.recipient_offer.confirmed = false
+                            end
+                            mockState.trade.offer_version = mockState.trade.offer_version + 1
+                            TradeApp:_overwrite_local_trade_state(mockState.trade)
+                            pcall(function() TradeApp:_lock_trade_for_appropriate_time() end)
+                            local petName2 = (InventoryDB.pets and InventoryDB.pets[item.kind] and InventoryDB.pets[item.kind].name) or item.kind
+                            pcall(function() TradeApp:_render_message_in_trade_chat(nil, CONFIG.PARTNER_NAME .. " removed " .. petName2 .. ".", true) end)
+                            break
+                        end
+                    end
+                end)
+                return
+            end
+        end
+        return origNamecall(self, ...)
+    end
+
     local suggestRemoveEvent = load("RouterClient").get_event("TradeAPI/SuggestRemoveItem")
     if suggestRemoveEvent then
         local mt = getrawmetatable(suggestRemoveEvent)
         if mt then
             local oldNamecall = mt.__namecall
             pcall(setreadonly, mt, false)
-            mt.__namecall = function(self, ...)
-                if self == suggestRemoveEvent and getnamecallmethod() == "FireServer" then
-                    local uniqueId = select(1, ...)
-                    if mockState.active and mockState.trade then
-                        -- Chat message immediately
-                        pcall(function()
-                            local item = TradeApp.can_suggest_removal_items and TradeApp.can_suggest_removal_items[uniqueId]
-                            local petName = item and ((InventoryDB.pets and InventoryDB.pets[item.kind] and InventoryDB.pets[item.kind].name) or item.kind) or "item"
-                            TradeApp:_render_message_in_trade_chat(nil, "You want " .. CONFIG.PARTNER_NAME .. " to remove " .. petName .. " from their offer", false)
-                        end)
-                        -- Partner removes after 0.6s
-                        task.spawn(function()
-                            task.wait(0.6)
-                            if not mockState.active or not mockState.trade then return end
-                            for i, item in ipairs(mockState.trade.recipient_offer.items) do
-                                if item.unique == uniqueId then
-                                    table.remove(mockState.trade.recipient_offer.items, i)
-                                    mockState.trade.recipient_offer.negotiated = false
-                                    mockState.trade.sender_offer.negotiated = false
-                                    if mockState.trade.current_stage == "confirmation" then
-                                        mockState.trade.current_stage = "negotiation"
-                                        mockState.trade.sender_offer.confirmed = false
-                                        mockState.trade.recipient_offer.confirmed = false
-                                    end
-                                    mockState.trade.offer_version = mockState.trade.offer_version + 1
-                                    TradeApp:_overwrite_local_trade_state(mockState.trade)
-                                    pcall(function() TradeApp:_lock_trade_for_appropriate_time() end)
-                                    local petName2 = (InventoryDB.pets and InventoryDB.pets[item.kind] and InventoryDB.pets[item.kind].name) or item.kind
-                                    pcall(function() TradeApp:_render_message_in_trade_chat(nil, CONFIG.PARTNER_NAME .. " removed " .. petName2 .. ".", true) end)
-                                    break
-                                end
-                            end
-                        end)
-                        return
-                    end
-                end
-                return oldNamecall(self, ...)
-            end
+            mt.__namecall = function(self, ...) return _suggestRemoveNamecall(oldNamecall, self, ...) end
             pcall(setreadonly, mt, true)
         end
     end
