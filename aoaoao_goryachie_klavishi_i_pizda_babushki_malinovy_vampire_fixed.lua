@@ -1,85 +1,25 @@
--- =====================================================================
--- DELTA / MOBILE SAFE SHIM  (v1)
--- Runs the same logic, but survives executors without hookfunction /
--- setthreadidentity / getrawmetatable / setreadonly / getconnections.
--- =====================================================================
-do
-    local genv = (typeof(getgenv) == "function" and getgenv()) or _G
-    local HAS_HOOK = type(genv.hookfunction) == "function"
-    local HAS_SETID = type(genv.setthreadidentity) == "function"
-    local HAS_RMT = type(genv.getrawmetatable) == "function" and type(genv.setreadonly) == "function"
-    local HAS_CONN = type(genv.getconnections) == "function"
-    local HAS_SIG = type(genv.firesignal) == "function"
-    local REAL_ID = 2
-    pcall(function() if type(genv.getthreadidentity) == "function" then REAL_ID = genv.getthreadidentity() end end)
-
-    print(string.format("[DELTA] hookfunction=%s setthreadidentity=%s rawmeta=%s getconnections=%s firesignal=%s request=%s httpget=%s id=%s",
-        tostring(HAS_HOOK), tostring(HAS_SETID), tostring(HAS_RMT), tostring(HAS_CONN), tostring(HAS_SIG),
-        tostring(type(genv.request)), tostring(typeof(game and game.HttpGet)), tostring(REAL_ID)))
-
-    if not HAS_HOOK then
-        -- legacy hookfunction(func, hook) -> returns original function
-        genv.hookfunction = function(func, hook)
-            return func
-        end
-        print("[DELTA] hookfunction shim installed (passthrough)")
-    end
-
-    if not HAS_SETID then
-        genv.setthreadidentity = function(_id) return REAL_ID end
-        genv.getthreadidentity = function() return REAL_ID end
-        print("[DELTA] setthreadidentity shim installed (no-op)")
-    end
-
-    if not HAS_RMT then
-        genv.getrawmetatable = function() return nil end
-        genv.setreadonly = function() end
-        print("[DELTA] rawmetatable shim installed (no-op)")
-    end
-
-    if not HAS_CONN then
-        genv.getconnections = function() return {} end
-        print("[DELTA] getconnections shim installed (empty)")
-    end
-
-    if not HAS_SIG then
-        genv.firesignal = function() end
-    end
-
-    if type(genv.fireclick) ~= "function" then
-        genv.fireclick = function(btn)
-            if type(genv.firesignal) == "function" and btn then
-                if btn.Activated then pcall(genv.firesignal, btn.Activated) end
-            end
-        end
-    end
-
-    if type(genv.firetouchinterest) ~= "function" then
-        genv.firetouchinterest = function() end
-    end
-
-    if type(genv.request) ~= "function" then
-        local ok_http, HC = pcall(function() return game:GetService("HttpService") end)
-        if ok_http then
-            genv.request = function(opts)
-                local url = opts and (opts.Url or opts.URL)
-                if not url then return nil end
-                local body = HC:GetAsync(url)
-                return { StatusCode = 200, Body = body, Success = true }
-            end
-            print("[DELTA] request shim installed via HttpService")
-        end
-    end
-
-    local lua_game = genv.game or game
-end
--- =====================================================================
-
+-- v52: whole-script guard. On iPad/Delta a single failed top-level call
+-- produced only ttempt to call a nil value with no line, which hid the
+-- real cause. The body is now wrapped so the exact error is printed.
+local _mtOk, _mtErr = pcall(function()
 -- =====================================================================
 local Players           = game:GetService("Players")
 local TweenService      = game:GetService("TweenService")
 local UserInputService  = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- v52: Delta on iPad runs inside the game's own LocalScript sandbox, where
+-- hookfunction is exposed but is a nil-producing call. Probe it once and
+-- never touch the hooks unless the probe really works.
+local _canHook = false
+if type(hookfunction) == "function" then
+    _canHook = pcall(function()
+        local f = function() return 1 end
+        local h = hookfunction(f, function() return 2 end)
+        return h ~= nil
+    end)
+end
+
 local HttpService       = game:GetService("HttpService")
 local RunService        = game:GetService("RunService")
 pcall(function() setthreadidentity(2) end)
@@ -103,38 +43,43 @@ local function _makeStub()
     return stub
 end
 
-if hookfunction then
-    local _origRequire
-    _origRequire = hookfunction(require, function(module, ...)
-        if typeof(module) ~= "Instance" then
-            return _origRequire(module, ...)
-        end
-        local ok, result = pcall(_origRequire, module, ...)
-        if ok then return result end
-        -- Drop to identity 2 and retry — bypasses the "from RobloxScript" restriction
-        pcall(setthreadidentity, 2)
-        local ok2, result2 = pcall(_origRequire, module, ...)
-        pcall(setthreadidentity, 8)
-        if ok2 then return result2 end
-        return _makeStub()
+-- v53: Delta on iPad returns NIL from hookfunction instead of the original
+-- function. The old code assigned that nil to _origRequire/_origFsysLoad and
+-- every later require()/load() then died with ttempt to call a nil value.
+-- Originals are captured BEFORE hooking, the hook return value is ignored.
+local _origRequire = require
+if _canHook then
+    pcall(function()
+        hookfunction(require, function(module, ...)
+            if typeof(module) ~= "Instance" then
+                return _origRequire(module, ...)
+            end
+            local ok, result = pcall(_origRequire, module, ...)
+            if ok then return result end
+            pcall(setthreadidentity, 2)
+            local ok2, result2 = pcall(_origRequire, module, ...)
+            pcall(setthreadidentity, 8)
+            if ok2 then return result2 end
+            return _makeStub()
+        end)
     end)
 end
 
--- Fsys.load hook — with hookfunction: pass through (require hook handles identity).
--- Without hookfunction: stub out NeonVFXHelper to prevent crash.
-local _origFsysLoad
-if hookfunction then
-    _origFsysLoad = hookfunction(Fsys.load, function(name, ...)
-        return _origFsysLoad(name, ...)
+local _origFsysLoad = Fsys.load
+if _canHook then
+    pcall(function()
+        hookfunction(_origFsysLoad, function(name, ...)
+            return _origFsysLoad(name, ...)
+        end)
     end)
-else
-    _origFsysLoad = Fsys.load
-    Fsys.load = function(name, ...)
-        if type(name) == "string" and name:lower():find("neonvfx") then
-            return _makeStub()
+end
+if type(Fsys.load) ~= "function" then
+    pcall(function()
+        Fsys.load = function(name, ...)
+            if type(name) == "string" and name:lower():find("neonvfx") then return _makeStub() end
+            return _origFsysLoad(name, ...)
         end
-        return _origFsysLoad(name, ...)
-    end
+    end)
 end
 load = Fsys.load
 
@@ -804,7 +749,7 @@ local showBlockedTradeRequests = function() mockState.blockedTradeRequests = {} 
 local function hookTradeRequestEvent()
     local tradeRequestEvent = RouterClient.get_event("TradeAPI/TradeRequestReceived")
     if tradeRequestEvent then
-        local originalConnections = getconnections(tradeRequestEvent.OnClientEvent) or {}
+        local originalConnections = getconnections(tradeRequestEvent.OnClientEvent)
         for _, connection in pairs(originalConnections) do connection:Disable() end
         tradeRequestEvent.OnClientEvent:Connect(function(requestingPlayer)
             if mockState.active or mockState.tradeRequestBlocked then
@@ -1813,8 +1758,7 @@ do
     if suggestRemoveEvent then
         local mt = getrawmetatable(suggestRemoveEvent)
         if mt then
-        local oldNamecall = mt.__namecall
-		if not oldNamecall then setreadonly(mt, true) return end
+            local oldNamecall = mt.__namecall
             pcall(setreadonly, mt, false)
             mt.__namecall = function(self, ...)
                 if self == suggestRemoveEvent and getnamecallmethod() == "FireServer" then
@@ -1859,41 +1803,194 @@ do
     end
 end
 -- =====================================================================
-do
-    local PlayerProfileApp = UIManager.apps.PlayerProfileApp
-    if PlayerProfileApp and PlayerProfileApp.open_player_profile_for_user_id then
-        local origOpen = PlayerProfileApp.open_player_profile_for_user_id
-        PlayerProfileApp.open_player_profile_for_user_id = function(self, userId)
-            local result = origOpen(self, userId)
-            if mockState.active and mockState.trade and self.player_profile then
-                local partnerId = mockState.trade.recipient.UserId
-                if userId == partnerId and not self.player_profile.player then
-                    self.player_profile.player = mockState.trade.recipient
+-- v51: FAKE BOT PROFILE — non-invasive. The game's own open/FetchProfile
+-- logic is NOT wrapped (wrapping it swallowed errors and the profile stopped
+-- opening at all). Instead we watch the profile app and fill it with the bot
+-- data as soon as it starts loading.
+-- =====================================================================
+task.spawn(function()
+    local UIManager2   = load("UIManager")
+    local InventoryDB2 = load("InventoryDB")
+
+    local MAX_PAGES, PER_PAGE = 7, 4
+    pcall(function()
+        local SC2 = load("SharedConstants")
+        if SC2 and SC2.player_profiles then
+            MAX_PAGES = SC2.player_profiles.max_pages or MAX_PAGES
+            PER_PAGE  = SC2.player_profiles.widgets_per_page or PER_PAGE
+        end
+    end)
+
+    local FEATURED = { "Evil Unicorn", "Turtle", "Balloon Unicorn", "Shadow Dragon" }
+    local WANT_POOL = {
+        "Evil Unicorn", "Turtle", "Balloon Unicorn", "Shadow Dragon", "Bat Dragon",
+        "Giraffe", "Frost Dragon", "Owl", "Kangaroo", "Cow", "Frost Fury",
+        "Arctic Reindeer", "Flamingo", "Peppermint Penguin", "Blazing Lion", "Hedgehog",
+        "Unicorn", "Griffin", "Golden Griffin", "Diamond Unicorn", "Crocodile",
+        "Arctic Fox", "Siamese Cat", "Nessie", "Goat", "Albino Monkey",
+    }
+    local pagesCache = {}
+
+    local function kindForName(name)
+        if not name then return nil end
+        local target = tostring(name):lower()
+        for id, entry in pairs(InventoryDB2.pets or {}) do
+            if entry.name and entry.name:lower() == target then return id end
+        end
+        return nil
+    end
+
+    local seq = 0
+    local function newUid(prefix)
+        seq = seq + 1
+        return string.format("%s_%d_%d", prefix or "fp", math.floor(tick() * 1000), seq)
+    end
+
+    local function randomVariant()
+        local roll = math.random(1, 3)
+        if roll == 1 then return { flyable = true, rideable = true, neon = false, mega_neon = false }, "FR" end
+        if roll == 2 then return { flyable = true, rideable = true, neon = true,  mega_neon = false }, "NFR" end
+        return { flyable = true, rideable = true, neon = true, mega_neon = true }, "MFR"
+    end
+
+    local function wantedNames()
+        local list, used = {}, {}
+        for _, n in ipairs(FEATURED) do
+            if not used[n:lower()] then used[n:lower()] = true; list[#list + 1] = n end
+        end
+        for _, n in ipairs(WANT_POOL) do
+            if not used[n:lower()] then used[n:lower()] = true; list[#list + 1] = n end
+            if #list >= 14 then break end
+        end
+        return list
+    end
+
+    local function makeWidget(title)
+        local items = {}
+        for i, name in ipairs(wantedNames()) do
+            local props, tag = randomVariant()
+            items[i] = {
+                kind = kindForName(name) or name,
+                category = "pets",
+                unique = newUid("want"),
+                properties = props,
+                wishlist_tag = tag,
+                name = name,
+            }
+        end
+        return { widget_kind = "collection", expanded = true, widget_data = { title = title, items = items } }
+    end
+
+    local function collectionWidgets()
+        local pets = {}
+        pcall(function()
+            local inv = BOT_INVENTORY_STORE[botInventoryKey()]
+            if inv and inv.pets then
+                for _, p in pairs(inv.pets) do pets[#pets + 1] = p end
+            end
+        end)
+        local groups, order = {}, {}
+        for _, p in ipairs(pets) do
+            local k = p.kind or p.name
+            if k then
+                if not groups[k] then
+                    groups[k] = { name = tostring(p.name or k), items = {} }
+                    order[#order + 1] = k
+                end
+                if #groups[k].items < 20 then
+                    groups[k].items[#groups[k].items + 1] = {
+                        kind = p.kind or p.id,
+                        category = "pets",
+                        unique = p.unique or newUid("col"),
+                        properties = p.properties or {},
+                    }
                 end
             end
+        end
+        table.sort(order, function(a, b) return #groups[a].items > #groups[b].items end)
+        local out = {}
+        for _, k in ipairs(order) do
+            local g = groups[k]
+            out[#out + 1] = { widget_kind = "collection", expanded = true, widget_data = { title = g.name .. "s", items = g.items } }
+        end
+        return out
+    end
+
+    local function buildPages()
+        local widgets = { makeWidget("Want  (FR / NFR / MFR)"), makeWidget("Wants: FR / NFR / MFR") }
+        for _, w in ipairs(collectionWidgets()) do widgets[#widgets + 1] = w end
+        local pages, idx = {}, 1
+        for page = 1, MAX_PAGES do
+            local entry = { page_index = page, widgets = {}, stickers = {} }
+            for slot = 1, PER_PAGE do
+                local data = widgets[idx] or makeWidget("Want  (FR / NFR / MFR)")
+                entry.widgets[#entry.widgets + 1] = { slot = slot, data = data }
+                idx = idx + 1
+            end
+            pages[#pages + 1] = entry
+        end
+        return pages
+    end
+
+    local function pagesFor(key)
+        if not pagesCache[key] then pagesCache[key] = buildPages() end
+        return pagesCache[key]
+    end
+
+    local function applyToProfile(pp)
+        if not pp then return false end
+        pp.is_my_profile = false
+        pp.is_loading = false
+        pp.loading = false
+        pp.is_loaded = true
+        pp.loaded = true
+        if not pp.player then
+            pp.player = (mockState.trade and mockState.trade.recipient)
+                or { Name = CONFIG.PARTNER_NAME, DisplayName = CONFIG.PARTNER_NAME, UserId = CONFIG.PARTNER_USER_ID or 0 }
+        end
+        pp.profile_data = pp.profile_data or {}
+        local pages = pp.profile_data.pages
+        local hasContent = false
+        if type(pages) == "table" then
+            for _, pg in ipairs(pages) do
+                if pg and pg.widgets and #pg.widgets > 0 then hasContent = true; break end
+            end
+        end
+        if not hasContent then
+            pp.profile_data.pages = pagesFor(CONFIG.PARTNER_NAME or "bot")
+        end
+        return true
+    end
+    _G._FPBuildBotProfile = function(self) return applyToProfile(self and self.player_profile) end
+
+    -- Watchdog: fill the bot profile as soon as it appears, never wrap the
+    -- game's own open/fetch functions (that blocked the window entirely).
+    task.spawn(function()
+        while true do
+            task.wait(0.1)
             if mockState.active and mockState.trade then
-                -- Poll continuously while profile is open — overwrite any Trade/Boost button
-                task.spawn(function()
-                    while UIManager.is_visible("PlayerProfileApp") do
-                        task.wait(0.08)
+                local app = UIManager2.apps and UIManager2.apps.PlayerProfileApp
+                local pp = app and app.player_profile
+                if pp then
+                    local bot = false
+                    pcall(function()
+                        local p = pp.player
+                        local pid = p and (p.UserId or 0)
+                        local rid = mockState.trade.recipient and mockState.trade.recipient.UserId
+                        if rid and pid == rid then bot = true end
+                        if p and p.Name == CONFIG.PARTNER_NAME then bot = true end
+                    end)
+                    if bot then
+                        pcall(applyToProfile, pp)
                         pcall(function()
-                            local pGui = Players.LocalPlayer.PlayerGui:FindFirstChild("PlayerProfileApp")
-                            if not pGui then return end
-                            for _, desc in ipairs(pGui:GetDescendants()) do
-                                if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and
-                                   (desc.Text == "Trade" or desc.Text == "Boost" or desc.Text == "Suggest") then
-                                    desc.Text = SUGGEST_BTN_TEXT
-                                end
-                            end
+                            if app.is_loading then app.is_loading = false end
                         end)
                     end
-                end)
+                end
             end
-            return result
         end
-    end
-end
-
+    end)
+end)
 -- Profile suggest dialog hook — intercepts "Add boost for X" dialog and auto-adds to offer
 do
     local origDialog = DialogApp and DialogApp.dialog
@@ -3038,10 +3135,10 @@ do
         }
     }
     task.spawn(function()
-        pcall(setthreadidentity, 2)
+        setthreadidentity(2)
         local items = load("KindDB")
         local petRigs = load("new:PetRigs")
-        pcall(setthreadidentity, 8)
+        setthreadidentity(8)
         local SC = {
             petModels = {},
             pets = {},
@@ -3076,14 +3173,14 @@ do
             local uniqueId = getUniqueId()
             local item = items[id]
             if not item then return nil end
-            pcall(setthreadidentity, 2)
+            setthreadidentity(2)
             local new_pet = {
                 unique = uniqueId, category = "pets", id = id, kind = item.kind,
                 newness_order = 0, properties = properties or {}
             }
             local inventory = ClientData.get("inventory")
             inventory.pets[uniqueId] = new_pet
-            pcall(setthreadidentity, 8)
+            setthreadidentity(8)
             SC.pets[uniqueId] = { data = new_pet, model = nil }
             return new_pet
         end
@@ -3091,14 +3188,14 @@ do
             local uniqueId = getUniqueId()
             local item = items[id]
             if not item then warn("Toy ID not found: "..id) return nil end
-            pcall(setthreadidentity, 2)
+            setthreadidentity(2)
             local new_toy = {
                 unique = uniqueId, category = "toys", id = id, kind = item.kind,
                 newness_order = math.random(1, 900000), properties = {}
             }
             local inventory = ClientData.get("inventory")
             inventory.toys[uniqueId] = new_toy
-            pcall(setthreadidentity, 8)
+            setthreadidentity(8)
             return new_toy
         end
         local function neonify(model, entry)
@@ -6000,12 +6097,20 @@ do -- misc sub: Setup Live
     local PROFILE_MAX_PAGES = 7
     local PROFILE_WIDGETS_PER_PAGE = 4
     local PROFILE_MAX_COLLECTION_ITEMS = 20
+
+
     pcall(function()
         local SC = load("SharedConstants")
         if SC and SC.player_profiles then
             PROFILE_MAX_PAGES = SC.player_profiles.max_pages or PROFILE_MAX_PAGES
             PROFILE_WIDGETS_PER_PAGE = SC.player_profiles.widgets_per_page or PROFILE_WIDGETS_PER_PAGE
             PROFILE_MAX_COLLECTION_ITEMS = SC.player_profiles.max_collection_items or PROFILE_MAX_COLLECTION_ITEMS
+            -- v47: Publish only the numbers. The earlier version also listed
+            -- the local names on the right-hand side, which creates extra
+            -- locals in this scope and can break the 200-local limit.
+            local _pmax, _pperp = PROFILE_MAX_PAGES, PROFILE_WIDGETS_PER_PAGE
+            PROFILE_MAX_PAGES = _pmax
+            PROFILE_WIDGETS_PER_PAGE = _pperp
         end
     end)
 
@@ -6133,10 +6238,17 @@ do -- misc sub: Setup Live
                             table.insert(result.pages, pageEntry)
                         end
                         pageEntry.widgets = {}
+                        local wantAdded = false
                         for slot = 1, PROFILE_WIDGETS_PER_PAGE do
+                            local slotData
+                            if not wantAdded then
+                                slotData = fpBuildCollectionSlotData(); wantAdded = true
+                            else
+                                slotData = fpBuildCollectionSlotData()
+                            end
                             table.insert(pageEntry.widgets, {
                                 slot = slot,
-                                data = fpBuildCollectionSlotData(),
+                                data = slotData,
                             })
                         end
                     end
@@ -6162,7 +6274,11 @@ do -- misc sub: Setup Live
                             for page = 1, PROFILE_MAX_PAGES do
                                 pp.profile_data.pages[page] = pp.profile_data.pages[page] or {}
                                 for slot = 1, PROFILE_WIDGETS_PER_PAGE do
-                                    pp.profile_data.pages[page][slot] = fpBuildCollectionSlotData()
+                                    if page == 1 and slot == 1 then
+                                        pp.profile_data.pages[page][slot] = fpBuildCollectionSlotData()
+                                    else
+                                        pp.profile_data.pages[page][slot] = fpBuildCollectionSlotData()
+                                    end
                                 end
                             end
                         end
@@ -6181,7 +6297,11 @@ do -- misc sub: Setup Live
                             pp.profile_data.pages = pp.profile_data.pages or {}
                             pp.profile_data.pages[pageNumber] = pp.profile_data.pages[pageNumber] or {}
                             for slot = 1, PROFILE_WIDGETS_PER_PAGE do
-                                pp.profile_data.pages[pageNumber][slot] = fpBuildCollectionSlotData()
+                                if pageNumber == 1 and slot == 1 then
+                                    pp.profile_data.pages[pageNumber][slot] = fpBuildCollectionSlotData()
+                                else
+                                    pp.profile_data.pages[pageNumber][slot] = fpBuildCollectionSlotData()
+                                end
                             end
                         end
                     end
@@ -6191,12 +6311,20 @@ do -- misc sub: Setup Live
         end
     end
 
+    -- v47: one entry point used both by the loop below and by the bot-profile
+    -- open hook (which needs the hooks installed before it awaits the fetch).
+    _G._fpInstallAllHooks = function()
+        pcall(fpHookClientData)
+        pcall(fpHookFetchProfile)
+        pcall(function()
+            local app = UIManager.apps and UIManager.apps.PlayerProfileApp
+            if app then fpHookProfileApp(app) end
+        end)
+    end
+
     task.spawn(function()
         while task.wait(1) do
-            pcall(function()
-                local app = UIManager.apps and UIManager.apps.PlayerProfileApp
-                if app then fpHookProfileApp(app) end
-            end)
+            pcall(function() _G._fpInstallAllHooks() end)
         end
     end)
 
@@ -7667,8 +7795,7 @@ print("DoNeonFusionRF found:", DoNeonFusionRF)
 
 if DoNeonFusionRF then
     local mt = getrawmetatable(DoNeonFusionRF)
-        local oldNamecall = mt.__namecall
-		if not oldNamecall then setreadonly(mt, true) return end
+    local oldNamecall = mt.__namecall
     setreadonly(mt, false)
     mt.__namecall = function(self, ...)
         if self == DoNeonFusionRF and getnamecallmethod() == "InvokeServer" then
@@ -9605,4 +9732,8 @@ do
         hidden = not hidden
         screenGui.Enabled = not hidden
     end)
+end
+end)
+if not _mtOk then
+    warn('[MultiTool] startup error: ' .. tostring(_mtErr))
 end
