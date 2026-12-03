@@ -130,6 +130,11 @@ do
         HashHelper._antiStackInstalled = true
         local _orig = HashHelper.get_item_data_hash
         HashHelper.get_item_data_hash = function(item_data)
+            -- v38: items that share _stack_group are intentionally identical and
+            -- must collapse into ONE backpack slot with an "xN" badge.
+            if item_data and item_data._stack_group then
+                return "stack_" .. tostring(item_data._stack_group)
+            end
             if item_data and item_data.unique then
                 return "nostack_" .. item_data.unique
             end
@@ -146,6 +151,9 @@ local mockState = {
     originalFunctions = {}, tradeHistory = {}, addedTradeIds = {},
     blockedTradeRequests = {}, pendingTradeRequest = false, canShowTradeRequest = true,
     tradeRequestBlocked = false, isMockTradeDialog = false,
+    -- v35: real trade settings switched off for the duration of the fake trade.
+    settingsOverridden = false,
+    savedTradeSettings = nil,
     backpackAccessGranted = false,
     originalDialogFunction = nil, originalGetTradeHistory = nil, originalReportScam = nil,
 }
@@ -332,7 +340,7 @@ end
 -- SELF BADGE IMAGE — module-level so Misc tab can change it
 local BADGE_IMAGE = "rbxassetid://4184878149"
 local SUGGEST_BTN_TEXT = "Suggest" -- changeable from Misc tab
-local BADGE_ICON_ENABLED = true -- toggled by Misc tab badge toggle
+local BADGE_ICON_ENABLED = false -- v37: badge auto-spawn disabled by default (toggle stays in Misc tab)
 
 -- SELF BADGE
 -- =====================================================================
@@ -418,14 +426,16 @@ local function _spawnReaction(imageId)
         emoji.Name = "ReactionTemplate"; emoji.BackgroundTransparency = 1; emoji.AnchorPoint = Vector2.new(0.5, 0.5)
     end
     emoji.Image = imageId; emoji.Parent = rf; emoji.ImageTransparency = 1; emoji.Size = UDim2.fromScale(0, 0)
+    -- v36: slightly varied emoji size so a burst does not look copy-pasted.
+    local _emojiSize = math.random(44, 62)
     TweenService:Create(emoji, TweenInfo.new(0.4, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {
-        ImageTransparency = 0, Size = UDim2.fromOffset(48, 48)
+        ImageTransparency = 0, Size = UDim2.fromOffset(_emojiSize, _emojiSize)
     }):Play()
     local rng = Random.new()
     local totalDur  = rng:NextNumber(2, 3.5)
     local vertSpeed = rng:NextNumber(0.23, 0.29)
     local fadeStart = totalDur * rng:NextNumber(0.65, 0.8)
-    local xPos  = rng:NextNumber(0.35, 0.45)
+    local xPos  = rng:NextNumber(0.28, 0.52)
     local xGoal = rng:NextNumber(0.1, 0.9)
     local spring = _EmojiSpring and _EmojiSpring.new(xPos, rng:NextNumber(1.1, 1.25), -0.5) or nil
     if spring then spring:set_goal(xGoal) end
@@ -451,9 +461,15 @@ local function startReactionLoop()
     if #_emojiReactions == 0 then return end
     reactionLoop = task.spawn(function()
         while mockState.active do
-            task.wait(math.random(8, 20) / 10)
+            -- v36: denser spam — shorter gaps plus 2-4 emoji bursts per tick.
+            task.wait(math.random(30, 80) / 100)
             if mockState.active and mockState.trade and #_emojiReactions > 0 then
-                pcall(_spawnReaction, _emojiReactions[math.random(1, #_emojiReactions)])
+                local burst = math.random(2, 4)
+                for i = 1, burst do
+                    if not (mockState.active and mockState.trade) then break end
+                    pcall(_spawnReaction, _emojiReactions[math.random(1, #_emojiReactions)])
+                    if i < burst then task.wait(math.random(8, 22) / 100) end
+                end
             end
         end
         reactionLoop = nil
@@ -500,7 +516,9 @@ local function addPetToPartnerOffer(petName, flags)
     if mockState.trade.current_stage == "confirmation" then return false end
     if #mockState.trade.recipient_offer.items >= 18 then return false end
     update_busy_indicators({ picking = true })
-    task.wait(0.5)
+    -- v20: "3 dots" search pause is random 1-4s instead of fixed 0.5s,
+    -- so the bot does not look scripted. Same as AUTO_CONFIRM_DELAY v19.
+    task.wait(math.random(1000, 4000) / 1000)
     if not mockState.active or not mockState.trade then update_busy_indicators({ picking = false }); return false end
 
     -- Generate random flags if not provided
@@ -553,6 +571,147 @@ local function storeOriginals()
 end
 storeOriginals()
 -- =====================================================================
+-- v35: REAL trade settings around the fake trade
+-- Opens the game's own Settings app, finds the trade-request row and
+-- cycles it to "Nobody" while the bot trade is open, then puts back the
+-- value the player had before. Because it goes through the game's own
+-- UI callbacks, other players get the server message
+-- "<name> does not accept trade requests!".
+-- =====================================================================
+local TradeSettingsCtl = { savedValue = nil, applied = false }
+
+local TRADE_SETTING_WORDS = { "trade request", "trade requests" }
+local TRADE_SETTING_OFF = {
+    ["nobody"] = true, ["no one"] = true, ["none"] = true, ["off"] = true,
+    ["no"] = true, ["disabled"] = true, ["never"] = true,
+}
+
+local function findSettingsGui()
+    local pg = Players.LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    return pg:FindFirstChild("SettingsApp") or pg:FindFirstChild("Settings") or pg:FindFirstChild("SettingsGui")
+end
+
+local function openSettingsGui()
+    local gui = findSettingsGui()
+    if gui and gui.Visible then return gui, true end
+    pcall(function() UIManager.set_app_visibility("SettingsApp", true) end)
+    task.wait(0.35)
+    gui = findSettingsGui()
+    return gui, false
+end
+
+local function closeSettingsGui(wasOpen)
+    if wasOpen then return end
+    pcall(function() UIManager.set_app_visibility("SettingsApp", false) end)
+end
+
+local function findTradeSettingRow(gui)
+    if not gui then return nil end
+    for _, d in ipairs(gui:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
+            local t = d.Text:lower()
+            for _, w in ipairs(TRADE_SETTING_WORDS) do
+                if t:find(w, 1, true) then return d end
+            end
+        end
+    end
+    return nil
+end
+
+local function rowContainer(row)
+    local node = row
+    for _ = 1, 5 do
+        if node and node.Parent then node = node.Parent else break end
+    end
+    return node
+end
+
+local function rowValueText(row)
+    local node = rowContainer(row)
+    if not node then return nil end
+    local found
+    for _, d in ipairs(node:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text and #d.Text <= 22 then
+            local t = d.Text:lower()
+            if TRADE_SETTING_OFF[t] or t == "everyone" or t == "friends"
+               or t == "friends only" or t == "on" or t == "enabled" then
+                found = t
+            end
+        end
+    end
+    return found
+end
+
+local function clickRowToggle(row)
+    local node = rowContainer(row)
+    if not node then return false end
+    for _, d in ipairs(node:GetDescendants()) do
+        if d:IsA("GuiButton") then
+            local clicked = false
+            pcall(function()
+                if getconnections then
+                    for _, c in ipairs(getconnections(d.MouseButton1Click)) do
+                        if c.Function then c.Function(); clicked = true end
+                    end
+                end
+            end)
+            if clicked then return true end
+        end
+    end
+    return false
+end
+
+local function setTradeRequestsOff()
+    local ok = false
+    pcall(function()
+        local gui, wasOpen = openSettingsGui()
+        if not gui then return end
+        local row = findTradeSettingRow(gui)
+        if not row then closeSettingsGui(wasOpen); return end
+        local cur = rowValueText(row)
+        if cur and TradeSettingsCtl.savedValue == nil then TradeSettingsCtl.savedValue = cur end
+        for _ = 1, 5 do
+            local v = rowValueText(row)
+            if v and TRADE_SETTING_OFF[v] then ok = true; break end
+            if not clickRowToggle(row) then break end
+            task.wait(0.25)
+        end
+        local v = rowValueText(row)
+        if v and TRADE_SETTING_OFF[v] then ok = true end
+        closeSettingsGui(wasOpen)
+    end)
+    TradeSettingsCtl.applied = ok
+    return ok
+end
+
+local function restoreTradeRequests()
+    if not TradeSettingsCtl.applied and TradeSettingsCtl.savedValue == nil then return end
+    pcall(function()
+        local gui, wasOpen = openSettingsGui()
+        if not gui then return end
+        local row = findTradeSettingRow(gui)
+        if row then
+            local want = TradeSettingsCtl.savedValue
+            for _ = 1, 5 do
+                local v = rowValueText(row)
+                if want and v == want then break end
+                if not want and (not v or not TRADE_SETTING_OFF[v]) then break end
+                if not clickRowToggle(row) then break end
+                task.wait(0.25)
+            end
+        end
+        closeSettingsGui(wasOpen)
+    end)
+    TradeSettingsCtl.applied = false
+    TradeSettingsCtl.savedValue = nil
+end
+
+-- Manual helpers for the command bar / debugging.
+_G._MockTradeSettingsOff = setTradeRequestsOff
+_G._MockTradeSettingsOn = restoreTradeRequests
+
+-- =====================================================================
 -- PARTNER AUTO ACTION
 -- =====================================================================
 -- Hook trade request event to block incoming requests while in mock trade (from reference)
@@ -572,6 +731,9 @@ local function hookTradeRequestEvent()
         for _, connection in pairs(originalConnections) do connection:Disable() end
         tradeRequestEvent.OnClientEvent:Connect(function(requestingPlayer)
             if mockState.active or mockState.tradeRequestBlocked then
+                -- v35: the real setting is switched off for the duration of the
+                -- fake trade, so the server refuses requests on its own. This
+                -- decline is only a fallback for requests that still slip in.
                 pcall(function()
                     RouterClient.get("TradeAPI/AcceptOrDeclineTradeRequest"):InvokeServer(requestingPlayer, false)
                 end)
@@ -757,6 +919,30 @@ end
 -- =====================================================================
 local randomFakeInventoryCache = {}
 
+-- v32: persistent bot backpacks. Every bot (partner name) keeps its own
+-- table here, so the SAME pets with the same unique ids come back on the
+-- next fake trade instead of being regenerated.
+local BOT_INVENTORY_STORE = _G.__MockBotInventories or {}
+_G.__MockBotInventories = BOT_INVENTORY_STORE
+
+local function botInventoryKey()
+    return tostring(CONFIG.PARTNER_NAME or "partner"):lower()
+end
+
+-- v33: a pet that lands in the bot's backpack must be filed by ITS rarity,
+-- so legendaries stay with legendaries and commons with commons. The value
+-- only matters inside its own rarity block, exactly like the generator does.
+local BOT_NEWNESS_SEQ = 0
+local function botNewnessForKind(kind)
+    local base = { legendary = 900000, ultra_rare = 700000, rare = 500000, uncommon = 300000, common = 100000 }
+    local dbEntry = InventoryDB.pets and InventoryDB.pets[kind]
+    local rarity = dbEntry and dbEntry.rarity
+    if type(rarity) ~= "string" then rarity = "common" end
+    BOT_NEWNESS_SEQ = BOT_NEWNESS_SEQ + 1
+    if BOT_NEWNESS_SEQ > 50000 then BOT_NEWNESS_SEQ = 1 end
+    return (base[rarity] or 100000) + 99999 + BOT_NEWNESS_SEQ
+end
+
 local function isEggPet(kind, dbEntry)
     local k = tostring(kind or ""):lower()
     local n = tostring(dbEntry and dbEntry.name or ""):lower()
@@ -860,6 +1046,14 @@ local function makeRandomFakePartnerInventory(tradeId)
         return randomFakeInventoryCache[tradeId]
     end
 
+    -- v32: reuse the bot's saved backpack if it already exists.
+    local bkey = botInventoryKey()
+    local saved = BOT_INVENTORY_STORE[bkey]
+    if saved then
+        randomFakeInventoryCache[tradeId] = saved
+        return saved
+    end
+
     local inv = {
         pets = {}, toys = {}, food = {}, gifts = {}, roleplay = {},
         stickers = {}, strollers = {}, transport = {}, pet_accessories = {}
@@ -939,7 +1133,374 @@ local function makeRandomFakePartnerInventory(tradeId)
         }
     end
 
+    -- v21: extra FR cheap pets (3 pcs) + extra NFR/NR cheap pets (4 pcs, random
+    -- combo per pet) from the SAME cheap pool. No high/mid tier here — the
+    -- pool is RANDOM_FAKE_CHEAP_PETS only, so these stay low value.
+    -- This goes into the bot's backpack that opens on "suggest", so the bot
+    -- has more cheap offers to search through.
+    local function addCheapVariant(flags, tag)
+        if #pool == 0 then return end
+        local kind = pool[math.random(1, #pool)]
+        local dbEntry = InventoryDB.pets[kind]
+        if not kind or not dbEntry or isEggPet(kind, dbEntry) then return end
+        local uid = HttpService:GenerateGUID(false)
+        local rarity = dbEntry.rarity or "common"
+        rarityCount[rarity] = (rarityCount[rarity] or 0) + 1
+        inv.pets[uid] = {
+            unique = uid,
+            category = "pets",
+            kind = kind,
+            id = kind,
+            name = dbEntry.name or kind,
+            newness_order = (rarityBase[rarity] or 100000) + 99999 - rarityCount[rarity],
+            properties = randomFakePetProperties(kind, dbEntry, flags),
+            is_hidden_from_backpack = false,
+            typechecked = true,
+            rarity = dbEntry.rarity or 1,
+            _random_variant_tag = tag,
+        }
+    end
+    for _ = 1, 3 do addCheapVariant(RANDOM_FAKE_FR_COMBO, "FR") end
+    for _ = 1, 4 do
+        -- random NFR or NR per pet (50/50)
+        local combo = math.random() < 0.5
+            and { F = true,  R = true, N = true,  M = false }
+            or  { F = false, R = true, N = true,  M = false }
+        addCheapVariant(combo, "N")
+    end
+
+    -- v22: more commons + "small mid tier" flavour.
+    -- +6 extra cheap commons (normal or R) so the bot backpack has more filler
+    -- to scroll through, and exactly:
+    --   2 legendary mid tier (Turtle / Kangaroo etc, NOT giraffe-tier)
+    --   3 ultra rare mid tier
+    --   1 rare mid tier, always Ride (e.g. Cow R / Goose R)
+    -- Everything is picked from a hand-curated list so no Giraffe / Bat Dragon
+    -- / Shadow Dragon ever appears automatically.
+    for _ = 1, 6 do
+        local combo = math.random() < 0.5
+            and { F = false, R = false, N = false, M = false }  -- Normal
+            or  { F = false, R = true,  N = false, M = false }  -- R
+        addCheapVariant(combo, "common")
+    end
+
+    -- v24: corrected pools per user spec.
+    -- Frost Dragon REMOVED (too expensive). Frost Fury stays as a MID tier.
+    -- Exactly 1 "high tier" = one of Cow / Goose / Elephant, ALWAYS Ride.
+    local HIGH_TIER_RIDE = { "Cow", "Goose", "Elephant" }
+    -- Exactly 3 ultra rare, fixed 3 different variants:
+    -- 1 Ride, 1 no-potion, 1 FR. Chosen from 5 names (no repeats).
+    local ULTRA_RARE_5 = { "Siamese Cat", "Crocodile", "Arctic Fox", "Peppermint", "Flamingo" }
+    -- The "my list" mid tiers: at most TWO of these may appear in one inventory.
+    -- v29: Frost Fury and bat dragons removed from here — they get their own
+    -- GUARANTEED 1-per-inventory blocks below, so they cannot duplicate.
+    local MID_TIER_MY_LIST = {
+        "Turtle", "Kangaroo", "Candyfloss Chick",
+        "Albino Monkey", "Candycorn", "Arctic Reindeer",
+    }
+    -- v29: Frost Fury — ALWAYS exactly 1 per inventory, random variant
+    -- (FR / R / no potions / NFR, with NFR slightly more likely).
+    local FROST_FURY_NAME = "Frost Fury"
+    -- v29: ALWAYS exactly 1 random bat dragon per inventory
+    -- (chocolate chip / strawberry shortcake / fairy), random variant,
+    -- NFR slightly more likely.
+    local BAT_DRAGON_NAMES = {
+        "Chocolate Chip Bat Dragon", "Strawberry Shortcake Bat Dragon", "Fairy Bat Dragon",
+    }
+    -- v27: LOW tier legends only — 5 pieces. Blazing Lion removed (mid tier),
+    -- Hedgehog removed (expensive), Diamond Butterfly removed (expensive).
+    -- Added gold/diamond griffin+unicorn family (mid-low legends).
+    local LEGENDARY_CHEAP = {
+        "Golden Griffin", "Golden Unicorn", "Diamond Unicorn", "Diamond Griffin",
+        "Nessie", "Goat", "Shark Puppy",
+        "Sugar Glider", "Meerkat", "Yeti",
+        "Flamingo", "Lion Cub", "Pink Cat", "Blue Dog",
+    }
+    -- v26: 10 random RARE pets (rare rarity only, no legends / no mid tiers).
+    local RARE_PETS_10 = {
+        "Cow", "Goose", "Pig", "Chicken", "Swan", "Emu", "Deer",
+        "Silly Duck", "Duckling", "Crab", "Turkey", "Rat", "Wolf",
+        "Rhino", "Horse", "Monkey", "Ocelot", "Snow Puma", "Dingo",
+        "Black Panther", "Koala", "Panda", "Zebra", "Otter", "Robin",
+    }
+    -- v28: 2-3 legendary pets from the GRYPHON / UNICORN family — MANDATORY
+    -- in every bot inventory. Golden + Diamond + regular variants, random
+    -- combo per pet (no potions / Ride / FR).
+    local GOLDEN_DIAMOND_FAMILY = {
+        "Golden Griffin", "Golden Unicorn", "Diamond Griffin", "Diamond Unicorn",
+        "Griffin", "Unicorn",
+    }
+    -- v28: Fairy Eggs block removed on the user's request (eggs not needed).
+    -- v24: +10 random ultra rare / uncommon / common — no repeats with the
+    -- cheap pool above and no repeats inside their own batch.
+    local EXTRA_MIXED_PETS = {
+        "Koala", "Emu", "Panda", "Zebra", "Giraffe Bicycle",
+        "Monkey", "Ocelot", "Snow Puma", "Dingo", "Black Panther",
+        "Rat", "Wolf", "Rhino", "Horse", "Pig",
+        "Swan", "Deer", "Crab", "Turkey", "Silly Duck",
+    }
+
+    local function addMidTier(name, flags, tag)
+        local kind, dbEntry = findPetKindByName(name)
+        if not kind or not dbEntry or isEggPet(kind, dbEntry) then return false end
+        local uid = HttpService:GenerateGUID(false)
+        local rarity = dbEntry.rarity or "rare"
+        rarityCount[rarity] = (rarityCount[rarity] or 0) + 1
+        inv.pets[uid] = {
+            unique = uid,
+            category = "pets",
+            kind = kind,
+            id = kind,
+            name = dbEntry.name or name,
+            newness_order = (rarityBase[rarity] or 500000) + 99999 - rarityCount[rarity],
+            properties = randomFakePetProperties(kind, dbEntry, flags),
+            is_hidden_from_backpack = false,
+            typechecked = true,
+            rarity = dbEntry.rarity or 1,
+            _random_variant_tag = tag,
+        }
+        return true
+    end
+
+    local usedMid = {}
+    local function pickFrom(list)
+        local pool2 = {}
+        for _, n in ipairs(list) do
+            if not usedMid[n] then table.insert(pool2, n) end
+        end
+        if #pool2 == 0 then return nil end
+        local n = pool2[math.random(1, #pool2)]
+        usedMid[n] = true
+        return n
+    end
+    -- v23 order: exactly 1 high tier (Cow / Goose / Elephant) ALWAYS Ride.
+    local highName = HIGH_TIER_RIDE[math.random(1, #HIGH_TIER_RIDE)]
+    if highName then
+        addMidTier(highName, { F = false, R = true, N = false, M = false }, "high-tier-ride")
+    end
+
+    -- v23: exactly 3 ultra rare, 3 DIFFERENT pets, one per variant:
+    -- 1 Ride, 1 no-potion (normal), 1 FR.
+    do
+        local ultraPool = {}
+        for _, n in ipairs(ULTRA_RARE_5) do ultraPool[#ultraPool + 1] = n end
+        for i = #ultraPool, 2, -1 do
+            local j = math.random(1, i)
+            ultraPool[i], ultraPool[j] = ultraPool[j], ultraPool[i]
+        end
+        local variants = {
+            { flags = { F = false, R = true,  N = false, M = false }, tag = "ultra-mid-ride" },
+            { flags = { F = false, R = false, N = false, M = false }, tag = "ultra-mid-normal" },
+            { flags = { F = true,  R = true,  N = false, M = false }, tag = "ultra-mid-fr" },
+        }
+        for idx, v in ipairs(variants) do
+            local n = ultraPool[idx]
+            if n then addMidTier(n, v.flags, v.tag) end
+        end
+    end
+
+    -- v24: 5 CHEAP legendary randoms (R / FR / no-potion per pet), no repeats.
+    do
+        local legPool = {}
+        for _, n in ipairs(LEGENDARY_CHEAP) do legPool[#legPool + 1] = n end
+        for i = #legPool, 2, -1 do
+            local j = math.random(1, i)
+            legPool[i], legPool[j] = legPool[j], legPool[i]
+        end
+        for i = 1, math.min(5, #legPool) do
+            local roll = math.random(1, 3)
+            local combo, tag
+            if roll == 1 then
+                combo = { F = false, R = true,  N = false, M = false }; tag = "legendary-cheap-R"
+            elseif roll == 2 then
+                combo = { F = true,  R = true,  N = false, M = false }; tag = "legendary-cheap-FR"
+            else
+                combo = { F = false, R = false, N = false, M = false }; tag = "legendary-cheap-normal"
+            end
+            if addMidTier(legPool[i], combo, tag) then
+                usedMid[legPool[i]] = true
+            end
+        end
+    end
+
+    -- v24: at most TWO pets from the user's MID-TIER list per inventory.
+    -- Frost Fury is in that list (kept as mid tier), so it can appear here
+    -- but only within this 1-2 cap.
+    do
+        local want = math.random(1, 2)
+        for _ = 1, want do
+            local n = pickFrom(MID_TIER_MY_LIST)
+            if not n then break end
+            local roll = math.random(1, 3)
+            local combo
+            if roll == 1 then
+                combo = { F = false, R = true,  N = false, M = false }
+            elseif roll == 2 then
+                combo = { F = true,  R = true,  N = false, M = false }
+            else
+                combo = { F = false, R = false, N = false, M = false }
+            end
+            addMidTier(n, combo, "mid-tier-my-list")
+        end
+    end
+
+    -- v29: GUARANTEED Frost Fury — exactly 1 per inventory, random variant.
+    -- NFR is slightly more likely (weight 40 / 20 / 20 / 20).
+    do
+        local roll = math.random(1, 100)
+        local combo
+        if roll <= 40 then
+            combo = { F = true,  R = true,  N = true,  M = false }  -- NFR
+        elseif roll <= 60 then
+            combo = { F = true,  R = true,  N = false, M = false }  -- FR
+        elseif roll <= 80 then
+            combo = { F = false, R = true,  N = false, M = false }  -- R
+        else
+            combo = { F = false, R = false, N = false, M = false }  -- no potions
+        end
+        if addMidTier(FROST_FURY_NAME, combo, "frost-fury-guaranteed") then
+            usedMid[FROST_FURY_NAME] = true
+        end
+    end
+
+    -- v29: GUARANTEED bat dragon — exactly 1 random one per inventory
+    -- (chocolate chip / strawberry shortcake / fairy), same variant weights.
+    do
+        local batName = BAT_DRAGON_NAMES[math.random(1, #BAT_DRAGON_NAMES)]
+        local roll = math.random(1, 100)
+        local combo
+        if roll <= 40 then
+            combo = { F = true,  R = true,  N = true,  M = false }  -- NFR
+        elseif roll <= 60 then
+            combo = { F = true,  R = true,  N = false, M = false }  -- FR
+        elseif roll <= 80 then
+            combo = { F = false, R = true,  N = false, M = false }  -- R
+        else
+            combo = { F = false, R = false, N = false, M = false }  -- no potions
+        end
+        if addMidTier(batName, combo, "bat-dragon-guaranteed") then
+            usedMid[batName] = true
+        end
+    end
+
+    -- v24: +10 random ultra rare / uncommon / common, no repeats,
+    -- and never duplicating anything already in this inventory.
+    do
+        local mixPool = {}
+        for _, n in ipairs(EXTRA_MIXED_PETS) do
+            if not usedMid[n] then mixPool[#mixPool + 1] = n end
+        end
+        for i = #mixPool, 2, -1 do
+            local j = math.random(1, i)
+            mixPool[i], mixPool[j] = mixPool[j], mixPool[i]
+        end
+        for i = 1, math.min(10, #mixPool) do
+            local roll = math.random(1, 3)
+            local combo
+            if roll == 1 then
+                combo = { F = false, R = false, N = false, M = false }
+            elseif roll == 2 then
+                combo = { F = false, R = true,  N = false, M = false }
+            else
+                combo = { F = true,  R = true,  N = false, M = false }
+            end
+            addMidTier(mixPool[i], combo, "mixed-extra")
+        end
+    end
+
+    -- v25: +50 ordinary COMMON pets in the bot's backpack (same style as the
+    -- "Spawn 50 Random Pets" button: random cheap commons, but WITHOUT
+    -- duplicates — each kind appears at most once). Uses RANDOM_FAKE_CHEAP_PETS
+    -- only, so no legends / mid tiers / expensive pets leak here.
+    do
+        local commonPool = {}
+        for _, n in ipairs(RANDOM_FAKE_CHEAP_PETS) do
+            if not usedMid[n] then commonPool[#commonPool + 1] = n end
+        end
+        for i = #commonPool, 2, -1 do
+            local j = math.random(1, i)
+            commonPool[i], commonPool[j] = commonPool[j], commonPool[i]
+        end
+        local want = math.min(50, #commonPool)
+        for i = 1, want do
+            local roll = math.random(1, 4)
+            local combo
+            if roll == 1 then
+                combo = { F = false, R = false, N = false, M = false }
+            elseif roll == 2 then
+                combo = { F = false, R = true,  N = false, M = false }
+            elseif roll == 3 then
+                combo = { F = true,  R = true,  N = false, M = false }
+            else
+                combo = { F = true,  R = true,  N = true,  M = false }
+            end
+            addMidTier(commonPool[i], combo, "common-50")
+            usedMid[commonPool[i]] = true
+        end
+    end
+
+    -- v26: +10 random RARE pets (rare rarity, no legends, no mid tiers),
+    -- each kind at most once.
+    do
+        local rarePool = {}
+        for _, n in ipairs(RARE_PETS_10) do
+            if not usedMid[n] then rarePool[#rarePool + 1] = n end
+        end
+        for i = #rarePool, 2, -1 do
+            local j = math.random(1, i)
+            rarePool[i], rarePool[j] = rarePool[j], rarePool[i]
+        end
+        for i = 1, math.min(10, #rarePool) do
+            local roll = math.random(1, 3)
+            local combo
+            if roll == 1 then
+                combo = { F = false, R = false, N = false, M = false }
+            elseif roll == 2 then
+                combo = { F = false, R = true,  N = false, M = false }
+            else
+                combo = { F = true,  R = true,  N = false, M = false }
+            end
+            addMidTier(rarePool[i], combo, "rare-10")
+            usedMid[rarePool[i]] = true
+        end
+    end
+
+    -- v28: MANDATORY 2-3 legendary Griffin/Unicorn pets from the Golden,
+    -- Diamond or regular collection (user request). Each pet gets a random
+    -- variant: no potions / Ride / FR. Different kinds, no repeats.
+    do
+        local famPool = {}
+        for _, n in ipairs(GOLDEN_DIAMOND_FAMILY) do
+            if not usedMid[n] then famPool[#famPool + 1] = n end
+        end
+        for i = #famPool, 2, -1 do
+            local j = math.random(1, i)
+            famPool[i], famPool[j] = famPool[j], famPool[i]
+        end
+        local famWant = math.random(2, 3)
+        local famAdded = 0
+        local idx = 1
+        while famAdded < famWant and idx <= #famPool do
+            local roll = math.random(1, 3)
+            local combo, tag
+            if roll == 1 then
+                combo = { F = false, R = true,  N = false, M = false }; tag = "golden-diamond-R"
+            elseif roll == 2 then
+                combo = { F = true,  R = true,  N = false, M = false }; tag = "golden-diamond-FR"
+            else
+                combo = { F = false, R = false, N = false, M = false }; tag = "golden-diamond-normal"
+            end
+            if addMidTier(famPool[idx], combo, tag) then
+                usedMid[famPool[idx]] = true
+                famAdded = famAdded + 1
+            end
+            idx = idx + 1
+        end
+    end
+
     randomFakeInventoryCache[tradeId] = inv
+    -- v32: remember this bot's backpack.
+    BOT_INVENTORY_STORE[bkey] = inv
     return inv
 end
 
@@ -1308,8 +1869,18 @@ do
 end
 local function partnerAutoAction()
     if not mockState.active or not mockState.trade or mockState.partnerActionPending then return end
+    -- v30: guard. Bot-first accept must not leave the flag stuck, otherwise
+    -- the player's confirm can never start the completion path.
     mockState.partnerActionPending = true
-    while TradeApp.lock_countdown and TradeApp.lock_countdown.is_going and TradeApp.lock_countdown:is_going() do task.wait(0.1) end    if mockState.trade and mockState.trade.current_stage == "negotiation" then
+    -- v30: bounded wait. A stuck lock countdown used to park this coroutine
+    -- forever with partnerActionPending = true, which blocked every later
+    -- attempt to finish the trade (eternal trade).
+    local _lockT0 = os.clock()
+    while TradeApp.lock_countdown and TradeApp.lock_countdown.is_going and TradeApp.lock_countdown:is_going() do
+        task.wait(0.1)
+        if os.clock() - _lockT0 > 20 then break end
+    end
+    if mockState.trade and mockState.trade.current_stage == "negotiation" then
         task.wait(CONFIG.AUTO_ACCEPT_DELAY)
         if mockState.active and mockState.trade then
             mockState.trade.recipient_offer.negotiated = true
@@ -1323,8 +1894,12 @@ local function partnerAutoAction()
                 mockState.trade.offer_version = mockState.trade.offer_version + 1; TradeApp:_overwrite_local_trade_state(mockState.trade)
             end
         end
+        -- v30: bot accepted first — release the flag so the player's own
+        -- Accept/Confirm can still drive the trade forward.
+        mockState.partnerActionPending = false
     elseif mockState.trade and mockState.trade.current_stage == "confirmation" then
-        task.wait(CONFIG.AUTO_CONFIRM_DELAY)
+        -- v19: random 1-4s instead of fixed1.5s so the bot looks human.
+        task.wait(math.random(1000,4000) / 1000)
         if mockState.active and mockState.trade then
             mockState.trade.recipient_offer.confirmed = true; mockState.trade.offer_version = mockState.trade.offer_version + 1
             TradeApp:_overwrite_local_trade_state(mockState.trade)
@@ -1343,13 +1918,48 @@ local function partnerAutoAction()
                     end
                 end)
                 task.wait(3)
+
+                -- v32: the bot KEEPS everything it already had (its pets never
+                -- change between trades) and gains a copy of every pet we handed
+                -- over, so the next Suggest shows the old list plus the new pets.
+                pcall(function()
+                    local bkey = botInventoryKey()
+                    local tid0 = tostring(mockState.trade.trade_id)
+                    local botInv = BOT_INVENTORY_STORE[bkey] or randomFakeInventoryCache[tid0]
+                    if not botInv then
+                        botInv = { pets = {}, toys = {}, food = {}, gifts = {}, roleplay = {},
+                                   stickers = {}, strollers = {}, transport = {}, pet_accessories = {} }
+                    end
+                    botInv.pets = botInv.pets or {}
+                    for _, item in ipairs(mockState.trade.sender_offer.items or {}) do
+                        local kind = item.kind or item.id
+                        if kind then
+                            local dbEntry = InventoryDB.pets and InventoryDB.pets[kind]
+                            local uid = HttpService:GenerateGUID(false)
+                            botInv.pets[uid] = {
+                                unique = uid,
+                                category = "pets",
+                                kind = kind,
+                                id = kind,
+                                name = (dbEntry and dbEntry.name) or kind,
+                                newness_order = botNewnessForKind(kind),
+                                properties = TableUtil.deep_copy(item.properties or {}),
+                                is_hidden_from_backpack = false,
+                                typechecked = true,
+                                rarity = (dbEntry and dbEntry.rarity) or 1,
+                            }
+                        end
+                    end
+                    BOT_INVENTORY_STORE[bkey] = botInv
+                end)
+
                 local record = createTradeHistoryRecord(mockState.trade)
                 appendToTradeHistory(record)
                 -- Capture items before state clears
                 local receivedItems = {}
                 local sentItems = {}
                 for _, item in ipairs(mockState.trade.recipient_offer.items) do
-                    table.insert(receivedItems, { kind = item.kind or item.id, properties = table.clone(item.properties or {}) })
+                    table.insert(receivedItems, { kind = item.kind or item.id, category = item.category or "pets", properties = table.clone(item.properties or {}) })
                 end
                 for _, item in ipairs(mockState.trade.sender_offer.items) do
                     if item.unique then table.insert(sentItems, item.unique) end
@@ -1377,12 +1987,15 @@ local function partnerAutoAction()
                         local shortKind = (kd and kd.kind) or kindKey
 
                         local props = item.properties
-                        if props.xp == nil then props.xp = 0 end
-                        if props.rp_name == nil then props.rp_name = "" end
+                        local cat = item.category or "pets"
+                        if cat == "pets" then
+                            if props.xp == nil then props.xp = 0 end
+                            if props.rp_name == nil then props.rp_name = "" end
+                        end
 
                         local uid = HttpService:GenerateGUID(false)
                         local itemData = {
-                            unique = uid, category = "pets",
+                            unique = uid, category = cat,
                             id = kindKey, kind = shortKind,
                             newness_order = math.huge,
                             properties = props,
@@ -1391,7 +2004,11 @@ local function partnerAutoAction()
 
                         pcall(setthreadidentity, 2)
                         local inv2 = ClientData.get("inventory")
-                        if inv2 and inv2.pets then inv2.pets[uid] = itemData end
+                        if inv2 then
+                            local bucket = itemData.category
+                            inv2[bucket] = inv2[bucket] or {}
+                            inv2[bucket][uid] = itemData
+                        end
                         pcall(setthreadidentity, 8)
 
                         -- Register in SpawnedPets so RouterClient equip hook handles it
@@ -1411,7 +2028,7 @@ local function partnerAutoAction()
                 mockState.active = false; mockState.trade = nil; mockState.tradeCompleting = false
                 mockState.isAddingItem = false; mockState.partnerActionPending = false
                 mockState.pendingTradeRequest = false; mockState.scamWarningShown = false
-                mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false
+                mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false; task.spawn(function() pcall(restoreTradeRequests) end)
                 UIManager.set_app_visibility("TradeApp", false)
                 task.wait(0.1); showBlockedTradeRequests()
                 if HintApp then HintApp:hint({ text = "The trade was successful!", length = 5, overridable = true }) end
@@ -1445,11 +2062,19 @@ local function hookTradeFunctions()
                     randomFakeInventoryCache[tid] = nil
                     suggestInventoryCache[tid] = nil
                 end
+                -- v32: keep the bot backpack alive in BOT_INVENTORY_STORE even
+                -- after the transient trade cache is cleared.
+                pcall(function()
+                    local ok, k = pcall(botInventoryKey)
+                    if ok and BOT_INVENTORY_STORE[k] then
+                        BOT_INVENTORY_STORE[k].pets = BOT_INVENTORY_STORE[k].pets or {}
+                    end
+                end)
                 mockState.backpackAccessGranted = false
                 mockState.trade = nil; mockState.active = false; mockState.isAddingItem = false
                 mockState.partnerActionPending = false; mockState.tradeCompleting = false
                 mockState.pendingTradeRequest = false; mockState.scamWarningShown = false
-                mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false
+                mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false; task.spawn(function() pcall(restoreTradeRequests) end)
                 self.local_trade_state = nil; showBlockedTradeRequests()
             end
         else return mockState.originalFunctions._overwrite_local_trade_state(self, newState) end
@@ -1562,7 +2187,10 @@ local function hookTradeFunctions()
         if mockState.active and mockState.trade then
             mockState.trade.sender_offer.confirmed = true; mockState.trade.offer_version = mockState.trade.offer_version + 1
             self:_overwrite_local_trade_state(mockState.trade)
-            if CONFIG.AUTO_PARTNER and not mockState.trade.recipient_offer.confirmed then task.spawn(partnerAutoAction) end
+            -- v30: if the bot confirmed first, this confirm used to spawn nothing and
+            -- the trade hung forever. Now it always drives the bot path, which
+            -- completes when both sides are confirmed.
+            if CONFIG.AUTO_PARTNER then task.spawn(partnerAutoAction) end
         else return mockState.originalFunctions._on_confirm_pressed(self) end
     end
     local origOnStateChanged = TradeApp._on_local_trade_state_changed
@@ -1614,7 +2242,7 @@ local function hookTradeFunctions()
             mockState.active = false; mockState.trade = nil; mockState.isAddingItem = false
             mockState.partnerActionPending = false; mockState.tradeCompleting = false
             mockState.pendingTradeRequest = false; mockState.scamWarningShown = false
-            mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false
+            mockState.canShowTradeRequest = true; mockState.tradeRequestBlocked = false; mockState.isMockTradeDialog = false; task.spawn(function() pcall(restoreTradeRequests) end)
             self:_overwrite_local_trade_state(nil); UIManager.set_app_visibility("TradeApp", false)
             pcall(function() if BackpackApp.reset_hidden_item_tag then BackpackApp:reset_hidden_item_tag("TradeApp") end end)
             showBlockedTradeRequests()
@@ -1646,6 +2274,10 @@ local function startMockTradeDirectly()
         mockState.backpackAccessGranted = false
         mockState.partnerActionPending = false; mockState.tradeCompleting = false; mockState.scamWarningShown = true
         mockState.tradeRequestBlocked = true; mockState.blockedTradeRequests = {}
+        -- v35: switch the REAL trade-request setting off through the game's
+        -- own Settings app, so other players get 'does not accept trade requests'.
+        mockState.settingsOverridden = true
+        task.spawn(function() pcall(setTradeRequestsOff) end)
         mockPartner = createMockPartner(); mockState.trade = createMockTrade(); mockState.active = true
         -- Pre-generate the bot inventory immediately so it already has random pets
         -- before the Suggest/backpack window is opened.
@@ -1814,7 +2446,8 @@ local function doBlockPlayer()
 end
 local function doAddRandomHighTier()
     if not mockState.active or not mockState.trade then
-        if HintApp then HintApp:hint({ text = "Start a trade first.", length = 2, overridable = true }) end; return
+        -- v31: the "Start a trade first." hint was removed on request.
+        return
     end
     if mockState.trade.current_stage == "confirmation" then
         if HintApp then HintApp:hint({ text = "Cannot modify during confirmation.", length = 2, overridable = true }) end; return
@@ -2118,12 +2751,87 @@ partnerAcceptBtn.MouseButton1Click:Connect(doPartnerAccept)
 partnerUnacceptBtn.MouseButton1Click:Connect(doPartnerUnaccept)
 makeSectionLabel("Blocking Control", 14); local blockBtn = makeFullBtn("Block Player", 15); blockBtn.MouseButton1Click:Connect(doBlockPlayer)
 makeSectionLabel("Adding Control", 16); local addHighTierBtn = makeFullBtn("Add Random High Tier", 17); addHighTierBtn.MouseButton1Click:Connect(doAddRandomHighTier)
-makeSectionLabel("Spinner Control", 18)
-local spinWheelBtn = makeFullBtn("Spin The Wheel", 19)
-spinWheelBtn.BackgroundColor3 = Color3.fromRGB(35,35,48)
-do local s = spinWheelBtn:FindFirstChildOfClass("UIStroke"); if s then s.Color = Color3.fromRGB(108,75,171) end end
-spinWheelBtn.MouseButton1Click:Connect(function()
-    if _G._ShowSpinWheel then _G._ShowSpinWheel() end
+-- v34: the Spinner button was replaced by a "Trade a Sandwich" button.
+-- It puts the login-reward sandwich into the fake trade (bot side) and the
+-- bot also keeps a copy in its saved backpack.
+makeSectionLabel("Item Control", 18)
+local tradeSandwichBtn = makeFullBtn("Trade a Sandwich", 19)
+tradeSandwichBtn.BackgroundColor3 = Color3.fromRGB(35,35,48)
+do local s = tradeSandwichBtn:FindFirstChildOfClass("UIStroke"); if s then s.Color = Color3.fromRGB(108,75,171) end end
+tradeSandwichBtn.MouseButton1Click:Connect(function()
+    if not mockState.active or not mockState.trade then return end
+    if mockState.trade.current_stage == "confirmation" then return end
+    if #mockState.trade.recipient_offer.items >= 18 then
+        if HintApp then HintApp:hint({ text = "Partner offer is full.", length = 2, overridable = true }) end
+        return
+    end
+    -- v35: same "..." busy indicator as the bot's own search, random 1-4s.
+    local sandBusy = mockState._sandwichBusy
+    if sandBusy then return end
+    mockState._sandwichBusy = true
+    update_busy_indicators({ picking = true })
+    task.wait(math.random(1000, 4000) / 1000)
+    mockState._sandwichBusy = false
+    if not mockState.active or not mockState.trade then update_busy_indicators({ picking = false }); return end
+    if mockState.trade.current_stage == "confirmation" then update_busy_indicators({ picking = false }); return end
+
+    -- Look the sandwich up by NAME in every InventoryDB category, so it works
+    -- whether the game stores it as food or as a pet.
+    local foundCat, foundKind, foundEntry
+    local catOrder = { "food", "pets", "pet_accessories", "toys", "gifts", "roleplay", "stickers" }
+    for pass = 1, 2 do
+        for _, catName in ipairs(catOrder) do
+            local catTable = InventoryDB[catName]
+            if type(catTable) == "table" then
+                for id, entry in pairs(catTable) do
+                    if type(entry) == "table" then
+                        local nm = tostring(entry.name or ""):lower()
+                        local hit = false
+                        if pass == 1 then
+                            hit = (nm == "sandwich")
+                        else
+                            hit = (nm:find("sandwich", 1, true) ~= nil)
+                        end
+                        if hit then foundCat, foundKind, foundEntry = catName, id, entry; break end
+                    end
+                end
+            end
+            if foundKind then break end
+        end
+        if foundKind then break end
+    end
+
+    if not foundKind then
+        update_busy_indicators({ picking = false })
+        if HintApp then HintApp:hint({ text = "Sandwich not found in InventoryDB.", length = 3, overridable = true }) end
+        return
+    end
+
+    local item = {
+        category = foundCat,
+        kind = foundKind,
+        id = foundKind,
+        name = foundEntry.name or "Sandwich",
+        unique = HttpService:GenerateGUID(),
+        properties = {},
+    }
+    table.insert(mockState.trade.recipient_offer.items, item)
+    mockState.trade.sender_offer.negotiated = false
+    mockState.trade.recipient_offer.negotiated = false
+    if mockState.trade.current_stage == "confirmation" then
+        mockState.trade.current_stage = "negotiation"
+        mockState.trade.sender_offer.confirmed = false
+        mockState.trade.recipient_offer.confirmed = false
+    end
+    mockState.trade.offer_version = mockState.trade.offer_version + 1
+    TradeApp:_overwrite_local_trade_state(mockState.trade)
+    pcall(function() if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end end)
+    pcall(function()
+        if TradeApp._render_message_in_trade_chat then
+            TradeApp:_render_message_in_trade_chat(nil, CONFIG.PARTNER_NAME .. " added " .. item.name .. ".", true)
+        end
+    end)
+    update_busy_indicators({ picking = false })
 end)
 do -- Fake Player Controls in Control tab
     local cf = controlFrame
@@ -3732,6 +4440,31 @@ local PRESET_USERS = {
     'Money_Money1000', 'Adelf_Heitler', 'Mangowewuwu', 'ChipsYdeutsch', 'CheasyCheese',
     'GusPlaysYou', 'Miami_City', 'ZodicolWantsPets', 'Moe_Farmsthegrass',
     'Sillyoldgoose', 'ObamaBeenLoading', 'Giraffe_Carrot', '89OliverWest',
+    'Bunzviii', 'Mouse_321', 'xXDarkWolf99Xx', 'PandaLuvsCookies', 'Th3_R3al_One',
+    'BaconHair4Life', 'FluffyUnic0rn', 'NinjaStealthMode', 'CookieMonster_YT', 'Pr0GamerVibes',
+    'SunsetDreamer22', 'IceCreamSandwich7', 'DiamondQueen2009', 'EpicDudeGaming', 'Starlight_Melody',
+    'ToxicTrades247', 'MegaPetCollector', 'BlxzyFarms', 'RichKid_Trading', 'NoobMaster_5000',
+    'Cxptain_Clutch', 'SkyHighFlyer88', 'LilPumpkinPie', 'GoldenRetrieverYT', 'Sp00kyGh0st',
+    'ChillVibesOnly420', 'TurboSpeed_Racer', 'BubbleGumPrincess', 'DarkPhoenix_Rise', 'LuckyCharm777',
+    'FrostyTheSnowKid', 'NeonLightsGlow', 'PixelatedDream', 'StormChaser_X', 'MysticWolfPack',
+    'CandyCrush3r', 'ElectricEel_Zap', 'ShadowNinja_Dark', 'RainbowDash_MLP', 'CosmicStardust99',
+    'TacoTuesday_Yum', 'BlazingFire_HD', 'ArcticFox_Cold', 'ThunderBolt_Fast', 'CrystalClear_Ice',
+    'MidnightOwl_Hoot', 'SugarRush_Sweet', 'VelvetCupcake', 'GhostFace_Boo', 'DragonSlayer_Pro',
+    'UnicornSparkle', 'NightHawk_Fly', 'OceanWave_Surf', 'VolcanoErupt_Hot', 'BlizzardStorm_Ice',
+    'JungleCat_Rawr', 'DesertFox_Sand', 'MoonlitPath_Walk', 'SunriseGlow_AM', 'TwilightZone_TV',
+    'GalaxyExplorer', 'NebulaCloud_Space', 'AsteroidBelt_Rock', 'CometTail_Zoom', 'BlackHole_Suck',
+    'WarpSpeed_Go', 'HyperDrive_Fast', 'QuantumLeap_Jump', 'ParallelWorld_Alt', 'TimeTraveler_2099',
+    'FutureBot_3000', 'RetroGamer_80s', 'VintageVibes_Old', 'ClassicCool_OG', 'LegendaryStatus',
+    'MythicalBeast_Roar', 'EpicWin_GG', 'ZephyrBreeze_Cool', 'VividDreamer_X', 'LunarEclipse_777',
+    'SolarFlare_Boom', 'CrimsonTide_Red', 'PlatinumPlayer_1', 'GoldRush_Miner', 'DiamondHands_Hold',
+    'EmberGlow_Fire', 'FrozenHeart_Ice', 'VelvetThunder_Zap', 'SilverBullet_Fast', 'CobaltBlue_Deep',
+    'RubyRed_Gem', 'TopazGold_Shine', 'SapphireSkies_Hi', 'PearlWhite_Pure', 'OnyxBlack_Dark',
+    'JadeGreen_Luck', 'AmethystPurple', 'OptimusPrime_Bot', 'MegaMind_Big', 'TitanForce_Power',
+    'ZenMaster_Calm', 'AlphaWolf_Lead', 'BetaTester_Bug', 'OmegaFinish_End', 'DeltaForce_Team',
+    'Phoenix rising_up', 'GriffinFlight_Fly', 'WyvernStrike_Hit', 'BasiliskGaze', 'KrakenDeep_Sea',
+    'LeviathanBig', 'ChimeraMix_Duo', 'MinotaurMaze_Run', 'PegasusWing_fLy_', 'FreyaLove_Heart',
+    'HermesFast_Run', 'ApolloSun_Bright', 'AthenaWise_Owl', 'ZeusThunder_Bolt', 'PoseidonWave_Sea',
+    'HadesUnder_World', 'AresBattle_War',
 }
 _G._PRESET_USERS = PRESET_USERS -- Expose for Control tab
 
@@ -4109,13 +4842,11 @@ do -- misc section 1
                     end
                 end)
 
-                -- Apply in-world badge above your name using ClientData.predict
+                -- v37: the in-world tag above your name is no longer pushed
+                -- automatically. The role can still be picked, but nothing is
+                -- applied to your nickname unless you explicitly clear it.
                 pcall(function()
-                    if cap.tag then
-                        ClientData.predict("player_tags", {cap.tag})
-                    else
-                        ClientData.predict("player_tags", {})
-                    end
+                    ClientData.predict("player_tags", {})
                 end)
             end)
         end
@@ -6138,7 +6869,7 @@ for i, msg in ipairs(CHAT_MESSAGES) do
     local capturedMsg = msg
     btn.MouseButton1Click:Connect(function()
         if not mockState.active or not mockState.trade then
-            if HintApp then HintApp:hint({ text = "Start a trade first.", length = 2, overridable = true }) end
+            -- v31: hint removed on request.
             return
         end
         pcall(function()
@@ -6611,13 +7342,20 @@ end
 local NextNewnessOrder = 60000
 
 -- Main item creator — must be defined before ClientSideDoNeonFusion uses it
-BPCreateInventoryItem = function(itemId, category, properties)
+-- Optional 4th argument lets Spawn All force a single sequential newness order
+-- so the inventory stays in the exact MFR -> NFR -> FR block order instead of
+-- grouping every MFR together, every NFR together, etc.
+BPCreateInventoryItem = function(itemId, category, properties, forcedNewness)
     local uniqueId = HttpService:GenerateGUID(false)
     local kd = load("KindDB")[itemId]
     if not kd then return nil end
     properties = properties or {}
     local newnessValue
-    if category == "pets" then
+    if forcedNewness ~= nil then
+        newnessValue = forcedNewness
+        if properties.rp_name == nil then properties.rp_name = "" end
+        if properties.xp == nil then properties.xp = 0 end
+    elseif category == "pets" then
         local gk = GetPropertyGroup(properties)
         NewnessGroups[gk] = NewnessGroups[gk] - 1
         newnessValue = NewnessGroups[gk]
@@ -6633,6 +7371,14 @@ BPCreateInventoryItem = function(itemId, category, properties)
         newness_order = newnessValue, properties = properties,
         _source = "mock_trade_gui",
     }
+    -- Keep favorite state on the item itself as well as in properties.
+    -- Spawn All uses this only for its selected favorites.
+    if properties.favorite or properties.favorited or properties.is_favorite or properties.is_favorited then
+        itemData.favorite = true
+        itemData.favorited = true
+        itemData.is_favorite = true
+        itemData.is_favorited = true
+    end
     pcall(function() setthreadidentity(2) end)
     local inv = ClientData.get("inventory")
     if inv and inv[category] then inv[category][uniqueId] = itemData end
@@ -7251,10 +7997,7 @@ botSpawnStroke.Thickness = 1.5
 botSpawnStroke.Parent = botSpawnBtn
 
 local function addSelectedPetToBot()
-    if not mockState.active or not mockState.trade then
-        if HintApp then HintApp:hint({text="Start a fake trade first.", length=2, overridable=true}) end
-        return
-    end
+    if not mockState.active or not mockState.trade then return end
 
     local kind, dbEntry = findPetKindByName(botSelectedPet)
     if not kind or not dbEntry or isEggPet(kind, dbEntry) then
@@ -7268,7 +8011,7 @@ local function addSelectedPetToBot()
     local rarityBase = {legendary=900000, ultra_rare=700000, rare=500000, uncommon=300000, common=100000}
     local pet = {
         unique=uid, category="pets", kind=kind, id=kind, name=dbEntry.name or kind,
-        newness_order=(rarityBase[dbEntry.rarity] or 100000)+math.random(1,99999),
+        newness_order=botNewnessForKind(kind),
         properties=randomFakePetProperties(kind, dbEntry, botSelectedVariant),
         is_hidden_from_backpack=false, typechecked=true, rarity=dbEntry.rarity or 1,
     }
@@ -7338,10 +8081,7 @@ addTradeBtn.MouseButton1Click:Connect(function()
         if HintApp then HintApp:hint({ text = "Enter a pet name first.", length = 2, overridable = true }) end
         return
     end
-    if not mockState.active or not mockState.trade then
-        if HintApp then HintApp:hint({ text = "Start a trade first.", length = 2, overridable = true }) end
-        return
-    end
+    if not mockState.active or not mockState.trade then return end
     task.spawn(function()
         local flags = { F = petFlags.F, R = petFlags.R, N = petFlags.N, M = petFlags.M }
         local ok = addPetToPartnerOffer(name, flags)
@@ -7393,37 +8133,338 @@ end)
 local function _spawnAllVariantsRun()
     if spawnAllBusy then return end
     spawnAllBusy = true
-    spawnAllBtn.Text = "Spawning Variants..."
+    spawnAllBtn.Text = "Spawning High Tiers..."
+
     task.spawn(function()
-        -- Fixed variants every high tier pet gets
-        local fixedVariants = {
-            { F=true,  R=true,  N=false, M=true  }, -- MFR
-            { F=true,  R=true,  N=true,  M=false }, -- NFR
-            { F=true,  R=true,  N=false, M=false }, -- FR
+        -- High-tier pool. The list is sorted below by the real pet rarity from
+        -- InventoryDB so the visible order is Legendary -> Ultra Rare -> Rare ->
+        -- Uncommon -> Common. Pets with the same rarity keep their original order.
+        local spawnAllHighTierPets = {
+            "Albino Monkey", "Shadow Dragon", "Bat Dragon", "Frost Dragon", "Giraffe", "Owl", "Parrot",
+            "Crow", "Evil Unicorn", "Arctic Reindeer", "Hedgehog", "Dalmatian", "Turtle",
+            "Kangaroo", "Lion", "Cupid Dragon", "Undead Jousting Horse", "Diamond Amazon",
+            "Glacier Moth", "Midnight Dragon", "Cabbit", "Sakura Spirit", "Arctic Dusk Dragon",
+            "Elephant", "Dango Penguins", "Cryptid", "Jekyll Hydra", "Chocolate Chip Bat Dragon",
+            "Cow", "Mermicorn", "Vampire Dragon", "Christmas Pudding Pup", "Blazing Lion",
+            "African Wild Dog", "Flamingo", "Diamond Butterfly", "Mini Pig", "Caterpillar",
+            "Candyfloss Chick", "Pelican", "Blue Dog", "Pink Cat", "Haetae",
+            "Peppermint Penguin", "Winged Tiger", "Sugar Glider", "Shark Puppy", "Goat",
+            "Sheeeeep", "Frost Fury", "Lion Cub", "Nessie", "Frostbite Bear",
+            "Balloon Unicorn", "Honey Badger", "Hot Doggo", "Crocodile", "Hare", "Ram", "Yeti",
+            "Lava Dragon", "Meerkat", "Jellyfish", "Happy Clam", "Orchid Butterfly",
+            "Many Mackerel", "Strawberry Shortcake Bat Dragon", "Zombie Buffalo",
+            "Fairy Bat Dragon", "Giant Panda", "Pirate Ghost Capuchin Monkey",
+            "Dragonfruit Fox", "Rose Dragon", "Silverback Gorilla", "Velocirooster", "Pineapple Owl",
         }
-        local function randFlags()
-            local f = math.random(0,1)==1; local r = math.random(0,1)==1
-            local roll = math.random(1,3)
-            return {F=f, R=r, N=roll==2, M=roll==3}
-        end
-        local count = 0
-        for _, petName in ipairs(HIGH_TIER_PETS) do
+
+        local rarityOrder = {
+            legendary = 1,
+            ultra_rare = 2,
+            rare = 3,
+            uncommon = 4,
+            common = 5,
+        }
+
+        local orderedPets = {}
+        for originalIndex, petName in ipairs(spawnAllHighTierPets) do
             local foundKind = findPetKind(petName)
             if foundKind then
-                -- 1 of each fixed variant
-                for _, flags in ipairs(fixedVariants) do
-                    BPCreateInventoryItem(foundKind, "pets", { flyable=flags.F, rideable=flags.R, neon=flags.N, mega_neon=flags.M, age=6, xp=0, rp_name="" })
-                    count = count + 1
-                end
-                -- 2 random variants unique to this pet
-                for _ = 1, 2 do
-                    local flags = randFlags()
-                    BPCreateInventoryItem(foundKind, "pets", { flyable=flags.F, rideable=flags.R, neon=flags.N, mega_neon=flags.M, age=6, xp=0, rp_name="" })
-                    count = count + 1
-                end
+                local dbEntry = InventoryDB.pets and InventoryDB.pets[foundKind]
+                local rarity = dbEntry and tostring(dbEntry.rarity or ""):lower() or ""
+                table.insert(orderedPets, {
+                    name = petName,
+                    kind = foundKind,
+                    rarity = rarity,
+                    rarityRank = rarityOrder[rarity] or 99,
+                    originalIndex = originalIndex,
+                })
             end
         end
-        if HintApp then HintApp:hint({ text = count .. " pets spawned!", length = 3, overridable = true }) end
+
+        table.sort(orderedPets, function(a, b)
+            if a.rarityRank ~= b.rarityRank then
+                return a.rarityRank < b.rarityRank
+            end
+            return a.originalIndex < b.originalIndex
+        end)
+
+        -- Start from 12 per species (3 MFR + 4 NFR + 5 FR), then make the
+        -- inventory look less uniform. FR can lose at most 2 pets; NFR and MFR
+        -- can occasionally lose 1 as well.
+        local function makeCounts()
+            -- Keep at least 2 MFR / 3 NFR / 3 FR so every section has
+            -- room for ONE gold-frame pet and ONE separate favorite pet.
+            -- v40: one more plain FR removed — now 1-2 per species.
+            local mfr, nfr, fr = 3, 4, 2
+
+            local frRemovals = math.random(0, 1)
+            fr = math.max(1, fr - frRemovals)
+
+            if math.random(1, 4) == 1 and nfr > 3 then
+                nfr = nfr - 1
+            end
+            if math.random(1, 5) == 1 and mfr > 2 then
+                mfr = mfr - 1
+            end
+
+            return mfr, nfr, fr
+        end
+
+        local function pickNonFrameIndex(count, frameIndex)
+            local choices = {}
+            for i = 1, count do
+                if i ~= frameIndex then
+                    choices[#choices + 1] = i
+                end
+            end
+            if #choices == 0 then return nil end
+            return choices[math.random(1, #choices)]
+        end
+
+        local count = 0
+        -- v40: every spawned unique, used to add +20 random favorites at the end.
+        local spawnedUniques = {}
+
+        -- v41: lock a pet the same way the lock button in the pet card does.
+        -- Different builds store it in different places, so all known spots
+        -- are filled: item fields, properties and the ClientData table.
+        local function applyLockFlags(item)
+            if not item then return end
+            item.locked = true
+            item.is_locked = true
+            item.trade_locked = true
+            item.is_trade_locked = true
+            item.tradable = false
+            item.properties = item.properties or {}
+            item.properties.locked = true
+            item.properties.is_locked = true
+            item.properties.trade_locked = true
+            item.properties.tradable = false
+            pcall(function()
+                local raw = ClientData.get_data and ClientData.get_data()
+                local pd = raw and raw[Players.LocalPlayer.Name]
+                if not pd then return end
+                pd.backpack_locked = pd.backpack_locked or {}
+                pd.backpack_locked[item.unique] = true
+                pd.backpack_locks = pd.backpack_locks or {}
+                pd.backpack_locks[item.unique] = true
+            end)
+        end
+
+        -- Backpack inventory is controlled by newness_order. One single
+        -- descending counter is used so each species stays together exactly as:
+        -- MFR of this species -> NFR of this species -> FR of this species -> next species.
+        local orderedNewness = 2000000
+
+        for _, petInfo in ipairs(orderedPets) do
+            local foundKind = petInfo.kind
+            local mfrCount, nfrCount, frCount = makeCounts()
+            local total = mfrCount + nfrCount + frCount
+
+            -- Friendship 11: exactly ONE MFR, ONE NFR and ONE FR of each
+            -- species get the golden friendship frame. This keeps the frames
+            -- noticeable without putting them on every pet in the group.
+            local friendshipMfrIndex = math.random(1, mfrCount)
+            local friendshipNfrIndex = math.random(1, nfrCount)
+            local friendshipFrIndex  = math.random(1, frCount)
+            -- v43: ONE extra NFR of every species also gets friendship 11
+            -- (golden frame). No extra pet is spawned — an existing NFR is
+            -- reused, never the one that is already the favorite.
+            local friendshipNfrIndex2 = nil
+            if nfrCount > 1 then
+                local poolIdx = {}
+                for i = 1, nfrCount do
+                    if i ~= friendshipNfrIndex then poolIdx[#poolIdx + 1] = i end
+                end
+                if #poolIdx > 0 then
+                    friendshipNfrIndex2 = poolIdx[math.random(1, #poolIdx)]
+                end
+            end
+
+            -- Exactly ONE favorite in each MFR/NFR/FR section.
+            -- The favorite is explicitly chosen from the non-frame slots, so
+            -- it can never be the gold-frame pet.
+            local favoriteMfrIndex = pickNonFrameIndex(mfrCount, friendshipMfrIndex)
+            local favoriteNfrIndex = friendshipNfrIndex
+            do
+                local c = {}
+                for i = 1, nfrCount do
+                    if i ~= friendshipNfrIndex and i ~= friendshipNfrIndex2 then c[#c + 1] = i end
+                end
+                if #c > 0 then favoriteNfrIndex = c[math.random(1, #c)] end
+            end
+            local favoriteFrIndex  = pickNonFrameIndex(frCount, friendshipFrIndex)
+
+            -- A few FR entries become Ride-only (R=true, F=false). Pick 0-2 per
+            -- species so some FR groups contain a small natural-looking mix.
+            local rideOnlySlots = {}
+            local rideOnlyCount = math.random(0, math.min(2, frCount))
+            while 0 < rideOnlyCount do
+                local slot = math.random(1, frCount)
+                if not rideOnlySlots[slot] then
+                    rideOnlySlots[slot] = true
+                    rideOnlyCount = rideOnlyCount - 1
+                end
+            end
+
+            local slotIndex = 0
+            local frIndex = 0
+
+            local function spawnVariant(flags, hasFriendshipFrame, isFavorite, stackGroup)
+                slotIndex = slotIndex + 1
+
+                local createdItem = BPCreateInventoryItem(foundKind, "pets", {
+                    flyable = flags.F,
+                    rideable = flags.R,
+                    neon = flags.N,
+                    mega_neon = flags.M,
+                    age = 6,
+                    xp = 0,
+                    friendship_level = hasFriendshipFrame and 11 or 0,
+                    friendship_xp = 0,
+                    -- Keep these fields for compatibility, but the REAL favorite
+                    -- state is stored in ClientData.<player>.backpack_favorites.
+                    favorite = isFavorite or false,
+                    favorited = isFavorite or false,
+                    is_favorite = isFavorite or false,
+                    is_favorited = isFavorite or false,
+                    rp_name = "",
+                }, orderedNewness)
+
+                -- v38: mark stack members so the backpack groups them (xN badge).
+                if createdItem and stackGroup then
+                    createdItem._stack_group = stackGroup
+                end
+                -- v40: remember this pet for the extra random favorites.
+                if createdItem and createdItem.unique then
+                    spawnedUniques[#spawnedUniques + 1] = createdItem
+                end
+
+                -- Adopt Me does not use the item properties above as the actual
+                -- star/favorite state. The diagnostic showed that favorites live
+                -- in ClientData.<player>.backpack_favorites[unique] = true.
+                if createdItem and isFavorite then
+                    pcall(function()
+                        local raw = ClientData.get_data and ClientData.get_data()
+                        local playerData = raw and raw[Players.LocalPlayer.Name]
+                        if playerData then
+                            playerData.backpack_favorites = playerData.backpack_favorites or {}
+                            playerData.backpack_favorites[createdItem.unique] = true
+                        end
+                    end)
+                end
+
+                orderedNewness = orderedNewness - 1
+                count = count + 1
+                return createdItem
+            end
+
+            -- MFR of this species first. Exactly one MFR gets the frame.
+            for i = 1, mfrCount do
+                spawnVariant(
+                    {F=true, R=true, N=false, M=true},
+                    i == friendshipMfrIndex,
+                    i == favoriteMfrIndex
+                )
+            end
+
+            -- Then NFR of the SAME species. Exactly one NFR gets the frame.
+            for i = 1, nfrCount do
+                spawnVariant(
+                    {F=true, R=true, N=true, M=false},
+                    (i == friendshipNfrIndex) or (i == friendshipNfrIndex2),
+                    i == favoriteNfrIndex
+                )
+            end
+
+            -- v45: NFR stack — 3 to 5 IDENTICAL NFR pets, one backpack slot
+            -- with an x2 / x3 / x4 badge (same technique as the FR stack).
+            local nfrStackSize = math.random(3, 5) -- v45: NFR stack x3-x5
+            local nfrStackGroup = "nfr_" .. foundKind .. "_" .. HttpService:GenerateGUID(false)
+            for _ = 1, nfrStackSize do
+                spawnVariant({F=true, R=true, N=true, M=false}, false, false, nfrStackGroup)
+            end
+
+            -- Finally FR of the SAME species. Exactly one FR gets the frame;
+            -- a few other FR entries are Ride-only (R=true, F=false).
+            for i = 1, frCount do
+                frIndex = i
+                local flags
+                if rideOnlySlots[frIndex] then
+                    flags = {F=false, R=true, N=false, M=false}
+                else
+                    flags = {F=true, R=true, N=false, M=false}
+                end
+                spawnVariant(flags, i == friendshipFrIndex, i == favoriteFrIndex)
+            end
+
+            -- v42: 2 locked pets per species — one FR and one Ride-only (R).
+            -- In EVERY species the locked FR is ALWAYS a favorite as well, and
+            -- in about every third species the locked R is a favorite too, so
+            -- there are clearly more favorites overall.
+            -- locked FR is ALWAYS favorite (spawnVariant stores the real star
+            -- in ClientData.backpack_favorites), friendship frame stays off.
+            local lockedFr = spawnVariant({F=true, R=true, N=false, M=false}, false, true)
+            applyLockFlags(lockedFr)
+            -- locked R is a favorite in roughly every third species.
+            local lockedRIsFav = (math.random(1, 3) == 1)
+            local lockedR = spawnVariant({F=false, R=true, N=false, M=false}, false, lockedRIsFav)
+            applyLockFlags(lockedR)
+
+            -- v45: FR stack — 4 to 8 IDENTICAL FR pets of this species. All of
+            -- them share friendship level 0 and the same _stack_group, so the
+            -- backpack shows them as one slot with an x2 / x3 / x4 badge.
+            local stackSize = math.random(4, 8) -- v45: FR stack x4-x8
+            local stackGroup = foundKind .. "_" .. HttpService:GenerateGUID(false)
+            for _ = 1, stackSize do
+                spawnVariant({F=true, R=true, N=false, M=false}, false, false, stackGroup)
+            end
+        end
+
+        -- v40: +20 extra RANDOM favorites spread over everything just spawned.
+        do
+            local extraWanted = 25 -- v42: a bit more favorites than before
+            local extraDone = 0
+            pcall(function()
+                local raw = ClientData.get_data and ClientData.get_data()
+                local playerData = raw and raw[Players.LocalPlayer.Name]
+                if not playerData then return end
+                playerData.backpack_favorites = playerData.backpack_favorites or {}
+                local favs = playerData.backpack_favorites
+
+                local poolCopy = {}
+                for i = 1, #spawnedUniques do poolCopy[i] = spawnedUniques[i] end
+                for i = #poolCopy, 2, -1 do
+                    local j = math.random(1, i)
+                    poolCopy[i], poolCopy[j] = poolCopy[j], poolCopy[i]
+                end
+
+                for i = 1, #poolCopy do
+                    if extraDone >= extraWanted then break end
+                    local it = poolCopy[i]
+                    if it and it.unique and not favs[it.unique] then
+                        favs[it.unique] = true
+                        it.favorite = true; it.favorited = true
+                        it.is_favorite = true; it.is_favorited = true
+                        if it.properties then
+                            it.properties.favorite = true
+                            it.properties.favorited = true
+                            it.properties.is_favorite = true
+                            it.properties.is_favorited = true
+                        end
+                        extraDone = extraDone + 1
+                    end
+                end
+            end)
+        end
+
+        if HintApp then
+            HintApp:hint({
+                text = count .. " high tier pets spawned (rarity order, MFR → NFR → FR, 3 friendship frames + 3 real favorites per species)!",
+                length = 4,
+                overridable = true,
+            })
+        end
         spawnAllBtn.Text = "Spawn All Variants"
         spawnAllBusy = false
     end)
